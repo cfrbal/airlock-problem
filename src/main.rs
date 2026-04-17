@@ -1,3 +1,159 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Inside,
+    Airlock,
+    Outside,
+}
+
+struct Astronaut {
+    name: &'static str,
+    position: Position,
+}
+
+impl Astronaut {
+    fn try_entry(&mut self, airlock: &Mutex<AirlockSystem>, barrier: &Barrier) {
+        loop {
+            match self.position {
+                Position::Outside => {
+                    // Try to depressurize
+                    operate(self.name, airlock, airlock_depressurize, 500, barrier);
+                    // Try to open outer door
+                    let mut entered = false;
+                    loop {
+                        operate(self.name, airlock, request_outer, 500, barrier);
+                        let state = airlock.lock().unwrap();
+                        if let AirlockState::OuterOpen = state.doors {
+                            entered = true;
+                        }
+                        drop(state);
+                        if entered { break; }
+                        thread::sleep(Duration::from_millis(200));
+                        thread::yield_now();
+                    }
+                    self.position = Position::Airlock;
+                    // Only close outer door if it's open
+                    let state = airlock.lock().unwrap();
+                    if let AirlockState::OuterOpen = state.doors {
+                        drop(state);
+                        operate(self.name, airlock, close_outer, 500, barrier);
+                    } else {
+                        drop(state);
+                    }
+                }
+                Position::Airlock => {
+                    // Try to pressurize
+                    let mut pressurized = false;
+                    loop {
+                        operate(self.name, airlock, airlock_pressurize, 500, barrier);
+                        let state = airlock.lock().unwrap();
+                        if let PressureState::Pressurized = state.pressure {
+                            pressurized = true;
+                        }
+                        drop(state);
+                        if pressurized { break; }
+                        thread::sleep(Duration::from_millis(200));
+                        thread::yield_now();
+                    }
+                    // Try to open inner door, with debug output
+                    let mut entered = false;
+                    loop {
+                        {
+                            let state = airlock.lock().unwrap();
+                            println!("[{}][DEBUG] Before request_inner: Doors: {:?} | Pressure: {:?}", self.name, state.doors, state.pressure);
+                        }
+                        operate(self.name, airlock, request_inner, 500, barrier);
+                        {
+                            let state = airlock.lock().unwrap();
+                            println!("[{}][DEBUG] After request_inner: Doors: {:?} | Pressure: {:?}", self.name, state.doors, state.pressure);
+                            if let AirlockState::InnerOpen = state.doors {
+                                entered = true;
+                            }
+                        }
+                        if entered { break; }
+                        thread::sleep(Duration::from_millis(200));
+                        thread::yield_now();
+                    }
+                    self.position = Position::Inside;
+                    // Only close inner door if it's open
+                    let state = airlock.lock().unwrap();
+                    if let AirlockState::InnerOpen = state.doors {
+                        drop(state);
+                        operate(self.name, airlock, close_inner, 500, barrier);
+                    } else {
+                        drop(state);
+                    }
+                    break;
+                }
+                Position::Inside => {
+                    println!("[{}] Already inside", self.name);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn try_exit(&mut self, airlock: &Mutex<AirlockSystem>, barrier: &Barrier) {
+        loop {
+            match self.position {
+                Position::Inside => {
+                    // Try to open inner door
+                    let mut entered = false;
+                    loop {
+                        operate(self.name, airlock, request_inner, 500, barrier);
+                        let state = airlock.lock().unwrap();
+                        if let AirlockState::InnerOpen = state.doors {
+                            entered = true;
+                        }
+                        drop(state);
+                        if entered { break; }
+                        thread::sleep(Duration::from_millis(200));
+                        thread::yield_now();
+                    }
+                    self.position = Position::Airlock;
+                    // Only close inner door if it's open
+                    let state = airlock.lock().unwrap();
+                    if let AirlockState::InnerOpen = state.doors {
+                        drop(state);
+                        operate(self.name, airlock, close_inner, 500, barrier);
+                    } else {
+                        drop(state);
+                    }
+                }
+                Position::Airlock => {
+                    // Try to depressurize
+                    operate(self.name, airlock, airlock_depressurize, 500, barrier);
+                    // Try to open outer door
+                    let mut exited = false;
+                    loop {
+                        operate(self.name, airlock, request_outer, 500, barrier);
+                        let state = airlock.lock().unwrap();
+                        if let AirlockState::OuterOpen = state.doors {
+                            exited = true;
+                        }
+                        drop(state);
+                        if exited { break; }
+                        thread::sleep(Duration::from_millis(200));
+                        thread::yield_now();
+                    }
+                    self.position = Position::Outside;
+                    // Only close outer door if it's open
+                    let state = airlock.lock().unwrap();
+                    if let AirlockState::OuterOpen = state.doors {
+                        drop(state);
+                        operate(self.name, airlock, close_outer, 500, barrier);
+                    } else {
+                        drop(state);
+                    }
+                    break;
+                }
+                Position::Outside => {
+                    println!("[{}] Already outside", self.name);
+                    break;
+                }
+            }
+        }
+    }
+}
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -52,11 +208,19 @@ fn depressurize(pressure_state: &mut PressureState) -> Result<String, String> {
 }
 
 fn airlock_pressurize(airlock: &mut AirlockSystem) -> Result<String, String> {
-    pressurize(&mut airlock.pressure)
+    if let AirlockState::Sealed = airlock.doors {
+        pressurize(&mut airlock.pressure)
+    } else {
+        Err("Cannot change pressure unless doors are sealed".to_string())
+    }
 }
 
 fn airlock_depressurize(airlock: &mut AirlockSystem) -> Result<String, String> {
-    depressurize(&mut airlock.pressure)
+    if let AirlockState::Sealed = airlock.doors {
+        depressurize(&mut airlock.pressure)
+    } else {
+        Err("Cannot change pressure unless doors are sealed".to_string())
+    }
 }
 
 fn request_outer(airlock: &mut AirlockSystem) -> Result<String, String> {
@@ -88,8 +252,9 @@ fn close_outer(airlock: &mut AirlockSystem) -> Result<String, String> {
 }
 
 fn request_inner(airlock: &mut AirlockSystem) -> Result<String, String> {
+    println!("[DEBUG][request_inner] Called with Doors: {:?} | Pressure: {:?}", airlock.doors, airlock.pressure);
     let prefix = "tried to open the door but";
-    match airlock.doors {
+    let result = match airlock.doors {
         AirlockState::Sealed => match airlock.pressure {
             PressureState::Depressurized => {
                 Err("Cannot open the inner door unless pressurized".to_string())
@@ -100,7 +265,9 @@ fn request_inner(airlock: &mut AirlockSystem) -> Result<String, String> {
             }
         },
         _ => Err("Cannot open the inner door unless sealed".to_string()),
-    }
+    };
+    println!("[DEBUG][request_inner] Returning: {:?}", result);
+    result
 }
 
 fn close_inner(airlock: &mut AirlockSystem) -> Result<String, String> {
@@ -173,54 +340,42 @@ fn main() {
     }));
     let barrier = Arc::new(Barrier::new(2));
 
-    let airlock1 = Arc::clone(&airlock);
-    let airlock = Arc::new(Mutex::new(AirlockSystem {
-        pressure: PressureState::Pressurized,
-        doors: AirlockState::Sealed,
-    }));
-    let barrier = Arc::new(Barrier::new(2));
+    let mut neil = Astronaut { name: "Neil Armstrong", position: Position::Outside };
+    let mut buzz = Astronaut { name: "Buzz Aldrin", position: Position::Inside };
 
     let airlock1 = Arc::clone(&airlock);
     let b1 = Arc::clone(&barrier);
-
     let airlock2 = Arc::clone(&airlock);
     let b2 = Arc::clone(&barrier);
 
     println!("Initial airlock state: {:?}", airlock.lock().unwrap().doors);
     println!("Initial pressure state: {:?}", airlock.lock().unwrap().pressure);
 
-    let handle1 = thread::spawn(move || {
-        // Neil Armstrong exits the habitat
-        operate("Neil Armstrong", &airlock1, request_inner, 1000, &b1); // Enter airlock from inside
-        operate("Neil Armstrong", &airlock1, close_inner, 1000, &b1);   // Close inner door
-        operate("Neil Armstrong", &airlock1, airlock_depressurize, 2000, &b1); // Depressurize
-        operate("Neil Armstrong", &airlock1, request_outer, 2000, &b1); // Open outer door
-        operate("Neil Armstrong", &airlock1, close_outer, 2000, &b1);   // Close outer door (now outside)
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-        // Neil Armstrong returns
-        operate("Neil Armstrong", &airlock1, request_outer, 1500, &b1); // Open outer door from outside
-        operate("Neil Armstrong", &airlock1, close_outer, 1500, &b1);   // Close outer door
-        operate("Neil Armstrong", &airlock1, airlock_pressurize, 1800, &b1); // Pressurize
-        operate("Neil Armstrong", &airlock1, request_inner, 1800, &b1); // Open inner door
-        operate("Neil Armstrong", &airlock1, close_inner, 1800, &b1);   // Close inner door (now inside)
+    let finished = Arc::new(AtomicUsize::new(0));
+    let finished1 = finished.clone();
+    let finished2 = finished.clone();
+
+    let handle1 = thread::spawn(move || {
+        b1.wait();
+        neil.try_entry(&airlock1, &b1);
+        println!("[Neil Armstrong] Final position: {:?}", neil.position);
+        finished1.fetch_add(1, Ordering::SeqCst);
     });
 
     let handle2 = thread::spawn(move || {
-        // Buzz Aldrin waits a bit, then exits after Neil returns
-        thread::sleep(Duration::from_millis(5000));
-        operate("Buzz Aldrin", &airlock2, request_inner, 1000, &b2); // Enter airlock from inside
-        operate("Buzz Aldrin", &airlock2, close_inner, 1000, &b2);   // Close inner door
-        operate("Buzz Aldrin", &airlock2, airlock_depressurize, 2000, &b2); // Depressurize
-        operate("Buzz Aldrin", &airlock2, request_outer, 2000, &b2); // Open outer door
-        operate("Buzz Aldrin", &airlock2, close_outer, 2000, &b2);   // Close outer door (now outside)
-
-        // Buzz Aldrin returns
-        operate("Buzz Aldrin", &airlock2, request_outer, 1500, &b2); // Open outer door from outside
-        operate("Buzz Aldrin", &airlock2, close_outer, 1500, &b2);   // Close outer door
-        operate("Buzz Aldrin", &airlock2, airlock_pressurize, 1800, &b2); // Pressurize
-        operate("Buzz Aldrin", &airlock2, request_inner, 1800, &b2); // Open inner door
-        operate("Buzz Aldrin", &airlock2, close_inner, 1800, &b2);   // Close inner door (now inside)
+        b2.wait();
+        buzz.try_exit(&airlock2, &b2);
+        println!("[Buzz Aldrin] Final position: {:?}", buzz.position);
+        finished2.fetch_add(1, Ordering::SeqCst);
     });
+
+    // Wait until both astronauts are finished
+    while finished.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 
     handle1.join().unwrap();
     handle2.join().unwrap();
